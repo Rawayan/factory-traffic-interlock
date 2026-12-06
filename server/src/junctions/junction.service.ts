@@ -145,6 +145,32 @@ export async function getJunctionById(idOrCode: string) {
 export async function getJunctionState(idOrCode: string) {
   const junction = await getJunctionById(idOrCode);
 
+  const [activeTransition, pendingCommand, activeOverride] =
+    await Promise.all([
+      prisma.transition.findFirst({
+        where: {
+          junctionId: junction.id,
+          status: { in: ["PENDING", "RUNNING"] },
+        },
+        orderBy: { createdAt: "asc" },
+      }),
+      prisma.controllerCommand.findFirst({
+        where: {
+          junctionId: junction.id,
+          status: "PENDING",
+        },
+        orderBy: { issuedAt: "desc" },
+      }),
+      prisma.manualOverride.findFirst({
+        where: {
+          junctionId: junction.id,
+          status: "ACTIVE",
+          expiresAt: { gt: new Date() },
+        },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+
   return {
     id: junction.id,
     name: junction.name,
@@ -154,6 +180,129 @@ export async function getJunctionState(idOrCode: string) {
     isActive: junction.isActive,
     signals: junction.signals,
     queues: junction.queues,
+    activeTransition,
+    pendingCommand,
+    activeOverride,
     updatedAt: junction.updatedAt,
+  };
+}
+
+/**
+ * Operator-acknowledged recovery reset. The caller asserts the
+ * physical intersection is clear. Forces every signal RED, cancels
+ * in-flight work, and returns the junction to a clean AUTOMATIC state.
+ */
+export async function recoverJunction(idOrCode: string) {
+  const junction = await getJunctionById(idOrCode);
+  const now = new Date();
+
+  await prisma.$transaction(async (tx) => {
+    await tx.signalState.updateMany({
+      where: { junctionId: junction.id },
+      data: { desiredState: "RED", actualState: "RED" },
+    });
+
+    await tx.transition.updateMany({
+      where: {
+        junctionId: junction.id,
+        status: { in: ["PENDING", "RUNNING"] },
+      },
+      data: { status: "CANCELLED", completedAt: now },
+    });
+
+    await tx.controllerCommand.updateMany({
+      where: {
+        junctionId: junction.id,
+        status: "PENDING",
+      },
+      data: {
+        status: "TIMEOUT",
+        timeoutAt: now,
+        responseMessage: "Reset by operator.",
+      },
+    });
+
+    await tx.manualOverride.updateMany({
+      where: {
+        junctionId: junction.id,
+        status: "ACTIVE",
+      },
+      data: { status: "CANCELLED" },
+    });
+
+    await tx.junction.update({
+      where: { id: junction.id },
+      data: {
+        mode: "AUTOMATIC",
+        controllerStatus: "ONLINE",
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        junctionId: junction.id,
+        eventType: "OPERATOR_RECOVERY_RESET",
+        entityType: "RECOVERY",
+        mode: "AUTOMATIC",
+        details: JSON.stringify({
+          resetAt: now.toISOString(),
+          forcedSignalState: "ALL_RED",
+        }),
+      },
+    });
+  });
+
+  return getJunctionState(junction.id);
+}
+
+export interface AuditHistoryFilters {
+  eventType?: string;
+  direction?: string;
+  mode?: string;
+  entityType?: string;
+  from?: Date;
+  to?: Date;
+  limit: number;
+  offset: number;
+}
+
+export async function getJunctionHistory(
+  idOrCode: string,
+  filters: AuditHistoryFilters,
+) {
+  const junction = await getJunctionById(idOrCode);
+
+  const where: Prisma.AuditLogWhereInput = {
+    junctionId: junction.id,
+    ...(filters.eventType ? { eventType: filters.eventType } : {}),
+    ...(filters.direction ? { direction: filters.direction } : {}),
+    ...(filters.mode ? { mode: filters.mode } : {}),
+    ...(filters.entityType ? { entityType: filters.entityType } : {}),
+    ...(filters.from || filters.to
+      ? {
+          createdAt: {
+            ...(filters.from ? { gte: filters.from } : {}),
+            ...(filters.to ? { lte: filters.to } : {}),
+          },
+        }
+      : {}),
+  };
+
+  const [items, total] = await Promise.all([
+    prisma.auditLog.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: filters.offset,
+      take: filters.limit,
+    }),
+    prisma.auditLog.count({ where }),
+  ]);
+
+  return {
+    junctionId: junction.id,
+    total,
+    limit: filters.limit,
+    offset: filters.offset,
+    items,
   };
 }

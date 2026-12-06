@@ -1,3 +1,4 @@
+
 import prisma from "../config/prisma.js";
 
 import {
@@ -18,17 +19,18 @@ export type PersistedCommandStatus =
 
 export class ControllerPersistence {
   /**
-   * Persist desired signal states and the command before
-   * sending anything to the physical/simulated controller.
+   * Save desired states and command before controller dispatch.
    */
-  async recordIssued(command: DomainControllerCommand): Promise<void> {
+  async recordIssued(
+    command: DomainControllerCommand,
+  ): Promise<void> {
     await prisma.$transaction(async (tx) => {
       for (const [direction, desiredState] of Object.entries(
         command.desiredStates,
       )) {
         if (!desiredState) continue;
 
-        await tx.signalState.updateMany({
+        const result = await tx.signalState.updateMany({
           where: {
             junctionId: command.junctionId,
             direction,
@@ -37,6 +39,12 @@ export class ControllerPersistence {
             desiredState,
           },
         });
+
+        if (result.count !== 1) {
+          throw new Error(
+            `Signal state not found: ${direction}`,
+          );
+        }
       }
 
       await tx.controllerCommand.create({
@@ -70,68 +78,77 @@ export class ControllerPersistence {
   }
 
   /**
-   * Persist the controller response.
-   * Actual signal states are changed only for a successful ACK.
+   * Save successful ACK and update actual signal states.
    */
   async recordAcknowledgement(
     command: DomainControllerCommand,
     acknowledgement: ControllerAcknowledgement,
     actualState: JunctionState,
   ): Promise<void> {
+    if (acknowledgement.status !== "ACK") {
+      throw new Error(
+        "recordAcknowledgement only accepts ACK responses.",
+      );
+    }
+
     await prisma.$transaction(async (tx) => {
-      const updateResult = await tx.controllerCommand.updateMany({
+      const result = await tx.controllerCommand.updateMany({
         where: {
           id: command.id,
+          junctionId: command.junctionId,
           status: "PENDING",
         },
         data: {
-          status: acknowledgement.status,
+          status: "ACK",
           responseMessage: acknowledgement.message,
           acknowledgedAt: acknowledgement.acknowledgedAt,
         },
       });
 
-      if (updateResult.count === 0) {
+      if (result.count !== 1) {
         throw new Error(
-          `Controller command ${command.id} is not pending.`,
+          `Command ${command.id} is not pending or does not exist.`,
         );
       }
 
-      if (acknowledgement.status === "ACK") {
-        for (const direction of Object.values(Direction)) {
-          await tx.signalState.updateMany({
-            where: {
-              junctionId: command.junctionId,
-              direction,
-            },
-            data: {
-              actualState: actualState.signals[direction].actualState,
-            },
-          });
-        }
+      for (const direction of Object.values(Direction)) {
+        const signal = actualState.signals[direction];
 
-        await tx.junction.update({
+        await tx.signalState.updateMany({
           where: {
-            id: command.junctionId,
+            junctionId: command.junctionId,
+            direction,
           },
           data: {
-            controllerStatus: "ONLINE",
+            actualState: signal.actualState,
+            desiredState: signal.desiredState,
           },
         });
       }
 
+      await tx.junction.update({
+        where: {
+          id: command.junctionId,
+        },
+        data: {
+          mode: actualState.mode,
+          controllerStatus: "ONLINE",
+        },
+      });
+
       await tx.auditLog.create({
         data: {
           junctionId: command.junctionId,
-          eventType: `CONTROLLER_COMMAND_${acknowledgement.status}`,
+          eventType: "CONTROLLER_COMMAND_ACK",
           entityType: "CONTROLLER_COMMAND",
           entityId: command.id,
           direction: command.stage.direction ?? null,
           details: JSON.stringify({
             commandId: command.id,
-            status: acknowledgement.status,
+            status: "ACK",
             message: acknowledgement.message,
             acknowledgedAt: acknowledgement.acknowledgedAt,
+            actualStates: actualState.signals,
           }),
         },
       });
@@ -139,8 +156,8 @@ export class ControllerPersistence {
   }
 
   /**
-   * Persist NACK, OFFLINE, or TIMEOUT.
-   * Never update actual signal states on failure.
+   * Save NACK, OFFLINE, or TIMEOUT.
+   * Actual signal states must remain unchanged.
    */
   async recordFailure(
     command: DomainControllerCommand,
@@ -150,22 +167,24 @@ export class ControllerPersistence {
     acknowledgedAt?: Date,
   ): Promise<void> {
     await prisma.$transaction(async (tx) => {
-      const updateResult = await tx.controllerCommand.updateMany({
+      const result = await tx.controllerCommand.updateMany({
         where: {
           id: command.id,
+          junctionId: command.junctionId,
           status: "PENDING",
         },
         data: {
           status,
           responseMessage: message,
           acknowledgedAt: acknowledgedAt ?? null,
-          timeoutAt: status === "TIMEOUT" ? new Date() : null,
+          timeoutAt:
+            status === "TIMEOUT" ? new Date() : null,
         },
       });
 
-      if (updateResult.count === 0) {
+      if (result.count !== 1) {
         throw new Error(
-          `Controller command ${command.id} is not pending.`,
+          `Command ${command.id} is not pending or does not exist.`,
         );
       }
 
@@ -197,6 +216,101 @@ export class ControllerPersistence {
       });
     });
   }
+
+  /**
+   * Check whether a command is still pending.
+   */
+  async isCommandPending(commandId: string): Promise<boolean> {
+    const command = await prisma.controllerCommand.findFirst({
+      where: {
+        id: commandId,
+        status: "PENDING",
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    return command !== null;
+  }
+
+  /**
+   * List persisted commands that are still awaiting acknowledgement.
+   */
+  async getPendingCommands(junctionId?: string) {
+    return prisma.controllerCommand.findMany({
+      where: {
+        status: "PENDING",
+        ...(junctionId ? { junctionId } : {}),
+      },
+      orderBy: { issuedAt: "desc" },
+      take: 100,
+    });
+  }
+
+  /**
+   * Persist simulated controller online/offline status.
+   */
+  async recordControllerStatus(
+    status: "ONLINE" | "OFFLINE",
+  ): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      const junctions = await tx.junction.findMany({
+        select: {
+          id: true,
+        },
+      });
+
+      await tx.junction.updateMany({
+        data: {
+          controllerStatus: status,
+        },
+      });
+
+      if (junctions.length > 0) {
+        await tx.auditLog.createMany({
+          data: junctions.map((junction) => ({
+            junctionId: junction.id,
+            eventType: `CONTROLLER_${status}`,
+            entityType: "CONTROLLER",
+            details: JSON.stringify({
+              controllerStatus: status,
+              source: "SIMULATION",
+            }),
+          })),
+        });
+      }
+    });
+  }
+
+  /**
+   * Retrieve persisted controller and signal information.
+   */
+  async getControllerStatus(junctionId: string) {
+    return prisma.junction.findUnique({
+      where: {
+        id: junctionId,
+      },
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        mode: true,
+        controllerStatus: true,
+        signals: {
+          orderBy: {
+            direction: "asc",
+          },
+          select: {
+            direction: true,
+            desiredState: true,
+            actualState: true,
+          },
+        },
+      },
+    });
+  }
 }
 
-export const controllerPersistence = new ControllerPersistence();
+export const controllerPersistence =
+  new ControllerPersistence();

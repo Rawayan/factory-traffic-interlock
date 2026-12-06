@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 
 import { persistentControllerService } from "./controller-service.js";
+import { controllerPersistence } from "./controller-persistence.js";
 import { simulatedController } from "./simulated-controller.js";
 
 const controllerRouter = Router();
@@ -14,7 +15,7 @@ const simulationConfigSchema = z.object({
     "DELAYED_ACK",
     "MANUAL_ACK",
   ]),
-  delayMs: z.number().int().min(0).optional(),
+  delayMs: z.number().int().min(0).max(60000).optional(),
 });
 
 const onlineSchema = z.object({
@@ -27,7 +28,7 @@ const acknowledgementSchema = z.object({
   message: z.string().max(500).optional(),
 });
 
-// POST /api/controller/simulation/config
+// Configure the next simulated controller response.
 controllerRouter.post("/simulation/config", (req, res) => {
   const validation = simulationConfigSchema.safeParse(req.body);
 
@@ -44,7 +45,7 @@ controllerRouter.post("/simulation/config", (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Controller simulation response configured.",
+      message: "Controller simulation configured.",
       data: validation.data,
     });
   } catch (error) {
@@ -58,8 +59,8 @@ controllerRouter.post("/simulation/config", (req, res) => {
   }
 });
 
-// POST /api/controller/simulation/online
-controllerRouter.post("/simulation/online", (req, res) => {
+// Set simulated controller online/offline and persist status.
+controllerRouter.post("/simulation/online", async (req, res) => {
   const validation = onlineSchema.safeParse(req.body);
 
   if (!validation.success) {
@@ -69,21 +70,36 @@ controllerRouter.post("/simulation/online", (req, res) => {
     });
   }
 
-  simulatedController.setOnline(validation.data.online);
+  const online = validation.data.online;
 
-  return res.status(200).json({
-    success: true,
-    message: validation.data.online
-      ? "Simulated controller is now online."
-      : "Simulated controller is now offline.",
-    data: {
-      online: simulatedController.isOnline(),
-    },
-  });
+  try {
+    simulatedController.setOnline(online);
+
+    await controllerPersistence.recordControllerStatus(
+      online ? "ONLINE" : "OFFLINE",
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: online
+        ? "Simulated controller is now online."
+        : "Simulated controller is now offline.",
+      data: {
+        online: simulatedController.isOnline(),
+      },
+    });
+  } catch (error) {
+    console.error("Controller status persistence error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to persist controller status.",
+    });
+  }
 });
 
-// POST /api/controller/ack
-controllerRouter.post("/ack", (req, res) => {
+// Submit ACK/NACK/OFFLINE for a pending command.
+controllerRouter.post("/ack", async (req, res) => {
   const validation = acknowledgementSchema.safeParse(req.body);
 
   if (!validation.success) {
@@ -96,30 +112,105 @@ controllerRouter.post("/ack", (req, res) => {
 
   const { commandId, status, message } = validation.data;
 
-  const pendingCommands =
-    simulatedController.getPendingCommandIds();
+  try {
+    const isPending =
+      await controllerPersistence.isCommandPending(commandId);
 
-  if (!pendingCommands.includes(commandId)) {
-    return res.status(404).json({
-      success: false,
-      message: "Pending controller command not found.",
-    });
-  }
+    const isInMemoryPending =
+      simulatedController.getPendingCommandIds().includes(commandId);
 
-  persistentControllerService.acknowledge(
-    commandId,
-    status,
-    message,
-  );
+    if (!isPending || !isInMemoryPending) {
+      return res.status(404).json({
+        success: false,
+        message: "Pending controller command not found.",
+      });
+    }
 
-  return res.status(200).json({
-    success: true,
-    message: "Controller acknowledgement submitted.",
-    data: {
+    persistentControllerService.acknowledge(
       commandId,
       status,
-    },
-  });
+      message,
+    );
+
+    return res.status(202).json({
+      success: true,
+      message: "Controller acknowledgement submitted.",
+      data: {
+        commandId,
+        status,
+      },
+    });
+  } catch (error) {
+    console.error("Controller acknowledgement error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to process controller acknowledgement.",
+    });
+  }
+});
+
+// List commands still awaiting an acknowledgement.
+controllerRouter.get("/pending", async (req, res) => {
+  const junctionId =
+    typeof req.query.junctionId === "string"
+      ? req.query.junctionId
+      : undefined;
+
+  try {
+    const commands =
+      await controllerPersistence.getPendingCommands(
+        junctionId,
+      );
+
+    const inMemory = new Set(
+      simulatedController.getPendingCommandIds(),
+    );
+
+    return res.status(200).json({
+      success: true,
+      count: commands.length,
+      data: commands.map((command) => ({
+        ...command,
+        manuallyAckable: inMemory.has(command.id),
+      })),
+    });
+  } catch (error) {
+    console.error("Pending command lookup error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve pending commands.",
+    });
+  }
+});
+
+// Get persisted controller and signal status for a junction.
+controllerRouter.get("/status/:junctionId", async (req, res) => {
+  try {
+    const status = await controllerPersistence.getControllerStatus(
+      req.params.junctionId,
+    );
+
+    if (!status) {
+      return res.status(404).json({
+        success: false,
+        message: "Junction not found.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: status,
+    });
+  } catch (error) {
+    console.error("Controller status lookup error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve controller status.",
+    });
+  }
 });
 
 export default controllerRouter;

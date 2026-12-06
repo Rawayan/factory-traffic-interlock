@@ -6,6 +6,8 @@ import {
   getJunctions,
   getJunctionById,
   getJunctionState,
+  getJunctionHistory,
+  recoverJunction,
   JunctionConflictError,
   JunctionNotFoundError,
 } from "./junction.service.js";
@@ -88,6 +90,76 @@ junctionRouter.get("/", async (req, res) => {
       success: true,
       count: junctions.length,
       data: junctions,
+    });
+  } catch (error) {
+    return handleRouteError(error, res);
+  }
+});
+
+const auditHistoryQuerySchema = z.object({
+  eventType: z.string().trim().min(1).max(80).optional(),
+  direction: z
+    .enum(["NORTH", "SOUTH", "EAST", "WEST"])
+    .optional(),
+  mode: z
+    .enum([
+      "AUTOMATIC",
+      "MANUAL",
+      "EMERGENCY",
+      "DEGRADED",
+      "FAIL_SAFE",
+    ])
+    .optional(),
+  entityType: z.string().trim().min(1).max(80).optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+// GET /api/junctions/:id/history
+junctionRouter.get("/:id/history", async (req, res) => {
+  const validation = auditHistoryQuerySchema.safeParse(req.query);
+
+  if (!validation.success) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid audit history filter.",
+      errors: validation.error.issues.map((issue) => ({
+        field: issue.path.join("."),
+        message: issue.message,
+      })),
+    });
+  }
+
+  const { from, to, ...rest } = validation.data;
+
+  try {
+    const history = await getJunctionHistory(req.params.id, {
+      ...rest,
+      ...(from ? { from: new Date(from) } : {}),
+      ...(to ? { to: new Date(to) } : {}),
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: history,
+    });
+  } catch (error) {
+    return handleRouteError(error, res);
+  }
+});
+
+// POST /api/junctions/:id/recover
+junctionRouter.post("/:id/recover", async (req, res) => {
+  try {
+    const state = await recoverJunction(req.params.id);
+
+    return res.status(200).json({
+      success: true,
+      message:
+        "Junction reset to ALL_RED and AUTOMATIC after operator recovery.",
+      data: state,
     });
   } catch (error) {
     return handleRouteError(error, res);
