@@ -1,8 +1,8 @@
-
 import express from "express";
 import cors from "cors";
 
 import telemetryRouter from "./telemetry/telemetry.routes.js";
+import junctionRouter from "./junctions/junction.routes.js";
 
 const app = express();
 
@@ -13,7 +13,6 @@ app.use(
 );
 
 app.use(express.json());
-
 app.use(express.urlencoded({ extended: true }));
 
 // Health check.
@@ -24,6 +23,9 @@ app.get("/health", (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Junction management APIs.
+app.use("/api/junctions", junctionRouter);
 
 // Telemetry ingestion API.
 app.use("/api/telemetry", telemetryRouter);
