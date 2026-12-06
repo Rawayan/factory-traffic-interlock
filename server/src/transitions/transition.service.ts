@@ -20,6 +20,8 @@ import {
 import { applyActualSignalStage } from "../controllers/controller-state.js";
 import { persistentControllerService } from "../controllers/controller-service.js";
 
+import { resolveJunction } from "../junctions/resolve-junction.js";
+
 interface TransitionControl {
   cancelRequested: boolean;
 }
@@ -267,11 +269,20 @@ async function executeTransitionPlan(
 }
 
 export async function startGreenTransition(
-  junctionId: string,
+  junctionIdOrCode: string,
   requestedDirection: Direction,
 ) {
-  // Reserve the junction synchronously so two concurrent callers
-  // cannot both build a plan for the same junction.
+  const resolved = await resolveJunction(junctionIdOrCode);
+
+  if (!resolved) {
+    throw new Error("Junction not found.");
+  }
+
+  const junctionId = resolved.id;
+
+  // Reserve the junction before building the plan so two concurrent
+  // callers cannot both execute a plan for the same junction. The
+  // check and reservation remain synchronous after resolution.
   if (activePlans.has(junctionId)) {
     throw new Error(
       "A transition is already running for this junction.",
@@ -423,13 +434,10 @@ export async function startGreenTransition(
 }
 
 export async function getTransitionHistory(
-  junctionId: string,
+  junctionIdOrCode: string,
   status?: string,
 ) {
-  const junction = await prisma.junction.findUnique({
-    where: { id: junctionId },
-    select: { id: true },
-  });
+  const junction = await resolveJunction(junctionIdOrCode);
 
   if (!junction) {
     throw new Error("Junction not found.");
@@ -437,7 +445,7 @@ export async function getTransitionHistory(
 
   return prisma.transition.findMany({
     where: {
-      junctionId,
+      junctionId: junction.id,
       ...(status ? { status } : {}),
     },
     orderBy: {

@@ -23,6 +23,12 @@ npm install
 npm install --prefix server
 npm install --prefix client
 
+# create local environment files (PowerShell / Windows)
+Copy-Item server/.env.example server/.env
+Copy-Item client/.env.example client/.env
+# On macOS/Linux use:
+# cp server/.env.example server/.env && cp client/.env.example client/.env
+
 # database (SQLite, relative to server/prisma)
 npm run db:migrate --prefix server
 npm run db:seed --prefix server
@@ -30,6 +36,9 @@ npm run db:seed --prefix server
 # run API (http://localhost:5000) and console (http://localhost:5173)
 npm run dev
 ```
+
+The `.env` files are intentionally gitignored; `.env.example` is committed and
+must be copied before running Prisma migrations.
 
 Or separately:
 
@@ -60,7 +69,11 @@ are direction/junction agnostic and do not hardcode Junction A.
 ## 2. API Reference
 
 All endpoints are JSON. The junction identifier accepts either the database
-`id` or the junction `code`.
+`id` or the junction `code` (case-insensitive), including telemetry, commands,
+transitions, and controller routes.
+
+Machine-readable API collection: [`server/docs/openapi.yaml`](server/docs/openapi.yaml)
+(import into Postman, Swagger UI, or any OpenAPI 3.0 tool).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -317,6 +330,9 @@ work, returns the junction to `AUTOMATIC`, and writes
 - Filterable immutable audit history API.
 - Pending command listing + manual acknowledgement API.
 - Crash recovery on startup + operator recovery reset.
+- Id/code resolution across telemetry, commands, transitions, and controller routes.
+- Transition-safe operator recovery and emergency-clear handling (in-flight plans
+  are cancelled and awaited before mode changes).
 - Operator Console: live intersection, desired vs actual, queues, mode,
   controller status, telemetry simulation, emergency, manual override, stress
   test, controller simulation/ACK, audit filtering, junction create/switch,

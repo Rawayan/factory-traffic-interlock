@@ -8,6 +8,7 @@ import { createEventId, createVehicleId } from "../lib/ids";
 interface ControlPanelProps {
   junctionId: string;
   busy: string | null;
+  transitionActive: boolean;
   onAction: (key: string, action: () => Promise<void>) => Promise<void>;
 }
 
@@ -22,12 +23,14 @@ const DIRECTIONS: Direction[] = ["NORTH", "SOUTH", "EAST", "WEST"];
 export function ControlPanel({
   junctionId,
   busy,
+  transitionActive,
   onAction,
 }: ControlPanelProps) {
   const [direction, setDirection] = useState<Direction>("NORTH");
   const [stressResults, setStressResults] = useState<StressResult[]>([]);
 
   const disabled = busy !== null;
+  const manualDisabled = disabled || transitionActive;
 
   function requestManualGreen(): void {
     void onAction("manual-green", async () => {
@@ -189,8 +192,13 @@ export function ControlPanel({
       <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           type="button"
-          disabled={disabled}
+          disabled={manualDisabled}
           onClick={requestManualGreen}
+          title={
+            transitionActive
+              ? "Wait for the active transition to settle."
+              : undefined
+          }
           className="rounded-lg bg-amber-600 px-3 py-2 text-sm font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Manual Green
@@ -198,13 +206,25 @@ export function ControlPanel({
 
         <button
           type="button"
-          disabled={disabled}
+          disabled={manualDisabled}
           onClick={returnToAutomatic}
+          title={
+            transitionActive
+              ? "Wait for the active transition to settle."
+              : undefined
+          }
           className="rounded-lg bg-slate-700 px-3 py-2 text-sm font-semibold text-white hover:bg-slate-600 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Return to Auto
         </button>
       </div>
+
+      {transitionActive && (
+        <p className="mt-2 text-[11px] font-medium text-sky-300">
+          Transition in progress — manual commands are disabled until it
+          settles.
+        </p>
+      )}
 
       <button
         type="button"

@@ -1,6 +1,11 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../config/prisma.js";
 
+import {
+  requestTransitionCancellation,
+  waitForTransitionIdle,
+} from "../transitions/transition.service.js";
+
 const DIRECTIONS = ["NORTH", "SOUTH", "EAST", "WEST"] as const;
 
 export class JunctionNotFoundError extends Error {
@@ -194,6 +199,13 @@ export async function getJunctionState(idOrCode: string) {
  */
 export async function recoverJunction(idOrCode: string) {
   const junction = await getJunctionById(idOrCode);
+
+  // Stop any in-flight plan at a safe stage boundary before forcing
+  // every signal to RED. Otherwise the still-running plan could
+  // re-apply a stage after the reset and undo the operator decision.
+  requestTransitionCancellation(junction.id);
+  await waitForTransitionIdle(junction.id);
+
   const now = new Date();
 
   await prisma.$transaction(async (tx) => {

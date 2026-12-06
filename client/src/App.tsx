@@ -281,6 +281,7 @@ function App() {
                     <ControlPanel
                       junctionId={state.id}
                       busy={busy}
+                      transitionActive={Boolean(state.activeTransition)}
                       onAction={runAction}
                     />
                   )}

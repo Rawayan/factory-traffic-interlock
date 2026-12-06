@@ -6,6 +6,10 @@ import {
   startGreenTransition,
   waitForTransitionIdle,
 } from "../transitions/transition.service.js";
+import {
+  resolveJunction,
+  type ResolvedJunction,
+} from "../junctions/resolve-junction.js";
 
 const MANUAL_OVERRIDE_MS = 5 * 60 * 1000;
 
@@ -17,6 +21,18 @@ const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function isDirection(value: string): value is Direction {
   return DIRECTIONS.includes(value as Direction);
+}
+
+async function requireJunction(
+  idOrCode: string,
+): Promise<ResolvedJunction> {
+  const junction = await resolveJunction(idOrCode);
+
+  if (!junction) {
+    throw new Error("Junction not found.");
+  }
+
+  return junction;
 }
 
 async function writeAudit(
@@ -131,10 +147,13 @@ export async function restoreManualOverrideTimers(): Promise<void> {
 }
 
 export async function requestManualGreen(
-  junctionId: string,
+  junctionIdOrCode: string,
   direction: Direction,
   requestedBy = "OPERATOR",
 ) {
+  const resolved = await requireJunction(junctionIdOrCode);
+  const junctionId = resolved.id;
+
   return junctionActor.run(junctionId, async () => {
     const junction = await prisma.junction.findUnique({
       where: { id: junctionId },
@@ -230,7 +249,10 @@ export async function requestManualGreen(
   });
 }
 
-export async function returnToAutomatic(junctionId: string) {
+export async function returnToAutomatic(junctionIdOrCode: string) {
+  const resolved = await requireJunction(junctionIdOrCode);
+  const junctionId = resolved.id;
+
   return junctionActor.run(junctionId, async () => {
     const junction = await prisma.junction.findUnique({
       where: { id: junctionId },
@@ -298,11 +320,16 @@ export async function returnToAutomatic(junctionId: string) {
  * Emergency always takes precedence over manual mode.
  */
 export async function requestEmergencyPreemption(
-  junctionId: string,
+  junctionIdOrCode: string,
   direction: Direction,
   vehicleId: string,
 ) {
-  await junctionActor.run(junctionId, async () => {
+  const resolved = await requireJunction(junctionIdOrCode);
+  const junctionId = resolved.id;
+
+  const outcome = await junctionActor.run<
+    { skipped: boolean }
+  >(junctionId, async () => {
     const junction = await prisma.junction.findUnique({
       where: { id: junctionId },
     });
@@ -311,6 +338,24 @@ export async function requestEmergencyPreemption(
 
     if (junction.controllerStatus !== "ONLINE") {
       throw new Error("Emergency transition blocked: controller is offline.");
+    }
+
+    // If the latest processed event for this vehicle is a clearance,
+    // the arrival was already superseded (events arrived milliseconds
+    // apart). Do not strand the junction in EMERGENCY for a vehicle
+    // that is no longer present.
+    const latestEvent = await prisma.telemetryEvent.findFirst({
+      where: {
+        junctionId,
+        vehicleId,
+        processingStatus: "PROCESSED",
+      },
+      orderBy: { sequenceNo: "desc" },
+      select: { eventType: true },
+    });
+
+    if (latestEvent?.eventType === "VEHICLE_CLEARED") {
+      return { skipped: true };
     }
 
     const overrides = await prisma.manualOverride.findMany({
@@ -357,7 +402,18 @@ export async function requestEmergencyPreemption(
 
     // Ask the running plan to cancel at the next safe stage boundary.
     requestTransitionCancellation(junctionId);
+
+    return { skipped: false };
   });
+
+  if (outcome.skipped) {
+    return {
+      status: "SKIPPED",
+      junctionId,
+      direction,
+      reason: "Vehicle already cleared; preemption not required.",
+    };
+  }
 
   // Wait outside the actor so the in-flight plan can finish its
   // current stage, then start the emergency plan from a settled
@@ -371,8 +427,15 @@ export async function requestEmergencyPreemption(
 }
 
 export async function finishEmergencyIfClear(
-  junctionId: string,
+  junctionIdOrCode: string,
 ) {
+  const resolved = await requireJunction(junctionIdOrCode);
+  const junctionId = resolved.id;
+
+  // Let any in-flight emergency transition settle before leaving
+  // EMERGENCY, otherwise the plan and the mode change race.
+  await waitForTransitionIdle(junctionId);
+
   return junctionActor.run(junctionId, async () => {
     const junction = await prisma.junction.findUnique({
       where: { id: junctionId },

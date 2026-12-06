@@ -28,6 +28,7 @@ const transitionStatusSchema = z.enum([
   "COMPLETED",
   "FAILED",
   "CANCELLED",
+  "INTERRUPTED",
 ]);
 
 // POST /api/junctions/:junctionId/transitions/green

@@ -5,6 +5,8 @@ import { persistentControllerService } from "./controller-service.js";
 import { controllerPersistence } from "./controller-persistence.js";
 import { simulatedController } from "./simulated-controller.js";
 
+import { resolveJunction } from "../junctions/resolve-junction.js";
+
 const controllerRouter = Router();
 
 const simulationConfigSchema = z.object({
@@ -152,12 +154,27 @@ controllerRouter.post("/ack", async (req, res) => {
 
 // List commands still awaiting an acknowledgement.
 controllerRouter.get("/pending", async (req, res) => {
-  const junctionId =
+  const junctionIdInput =
     typeof req.query.junctionId === "string"
       ? req.query.junctionId
       : undefined;
 
   try {
+    let junctionId: string | undefined;
+
+    if (junctionIdInput) {
+      const resolved = await resolveJunction(junctionIdInput);
+
+      if (!resolved) {
+        return res.status(404).json({
+          success: false,
+          message: "Junction not found.",
+        });
+      }
+
+      junctionId = resolved.id;
+    }
+
     const commands =
       await controllerPersistence.getPendingCommands(
         junctionId,
@@ -188,16 +205,18 @@ controllerRouter.get("/pending", async (req, res) => {
 // Get persisted controller and signal status for a junction.
 controllerRouter.get("/status/:junctionId", async (req, res) => {
   try {
-    const status = await controllerPersistence.getControllerStatus(
-      req.params.junctionId,
-    );
+    const resolved = await resolveJunction(req.params.junctionId);
 
-    if (!status) {
+    if (!resolved) {
       return res.status(404).json({
         success: false,
         message: "Junction not found.",
       });
     }
+
+    const status = await controllerPersistence.getControllerStatus(
+      resolved.id,
+    );
 
     return res.status(200).json({
       success: true,

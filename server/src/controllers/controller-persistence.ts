@@ -126,12 +126,16 @@ export class ControllerPersistence {
         });
       }
 
+      // Do not persist `mode` here. The mode is owned by the
+      // arbitration/recovery layers and was captured when the plan
+      // started; writing it back on every ACK could resurrect a mode
+      // that changed mid-transition (for example EMERGENCY after the
+      // emergency was cleared).
       await tx.junction.update({
         where: {
           id: command.junctionId,
         },
         data: {
-          mode: actualState.mode,
           controllerStatus: "ONLINE",
         },
       });
