@@ -1,4 +1,3 @@
-
 import { randomUUID } from "node:crypto";
 
 import {
@@ -11,21 +10,34 @@ import {
 } from "../domain/models.js";
 
 import { applyDesiredSignalStage } from "../domain/state-machine.js";
-import { setControllerStatus, setJunctionMode } from "../domain/junction-state.js";
-import { junctionActor, JunctionActor } from "../domain/junction-actor.js";
+import {
+  setControllerStatus,
+  setJunctionMode,
+} from "../domain/junction-state.js";
+import {
+  junctionActor,
+  JunctionActor,
+} from "../domain/junction-actor.js";
 
 import type { ControllerAdapter } from "./controller-adapter.js";
 import {
   ControllerCommand,
   ControllerExecutionResult,
 } from "./controller-types.js";
+
 import { applyActualSignalStage } from "./controller-state.js";
+import { simulatedController } from "./simulated-controller.js";
+import {
+  ControllerPersistence,
+  controllerPersistence,
+} from "./controller-persistence.js";
 
 export class ControllerService {
   constructor(
     private readonly adapter: ControllerAdapter,
     private readonly acknowledgementTimeoutMs = 3000,
     private readonly actor: JunctionActor = junctionActor,
+    private readonly persistence: ControllerPersistence | null = null,
   ) {
     if (
       !Number.isInteger(acknowledgementTimeoutMs) ||
@@ -44,67 +56,122 @@ export class ControllerService {
     return this.actor.run(state.id, async () => {
       const desiredState = applyDesiredSignalStage(state, stage);
 
-      const command = this.createCommand(
-        desiredState,
-        stage,
-      );
+      const command = this.createCommand(desiredState, stage);
+
+      /*
+       * STEP 1:
+       * Persist command and desired states before dispatch.
+       *
+       * If persistence fails, do not send the command
+       * to the controller.
+       */
+      if (this.persistence) {
+        await this.persistence.recordIssued(command);
+      }
+
+      /*
+       * STEP 2:
+       * Dispatch and wait for controller acknowledgement.
+       */
+      let acknowledgement;
 
       try {
         await this.adapter.dispatch(command);
 
-        const acknowledgement =
+        acknowledgement =
           await this.adapter.waitForAcknowledgement(
             command.id,
             this.acknowledgementTimeoutMs,
           );
-
-        if (acknowledgement.status !== "ACK") {
-          const failedState = this.enterFailSafe(
-            desiredState,
-            acknowledgement.status,
-          );
-
-          return {
-            success: false,
-            state: failedState,
-            command,
-            acknowledgement,
-            error: acknowledgement.message,
-          };
-        }
-
-        const actualState = applyActualSignalStage(
-          desiredState,
-          stage,
-        );
-
-        const onlineState = setControllerStatus(
-          actualState,
-          ControllerStatus.ONLINE,
-        );
-
-        return {
-          success: true,
-          state: onlineState,
-          command,
-          acknowledgement,
-        };
       } catch (error) {
         const failedState = this.enterFailSafe(
           desiredState,
           "TIMEOUT",
         );
 
+        const message =
+          error instanceof Error
+            ? error.message
+            : "Unknown controller error.";
+
+        if (this.persistence) {
+          await this.persistence.recordFailure(
+            command,
+            "TIMEOUT",
+            message,
+            failedState,
+          );
+        }
+
         return {
           success: false,
           state: failedState,
           command,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Unknown controller error.",
+          error: message,
         };
       }
+
+      /*
+       * STEP 3:
+       * NACK and OFFLINE must never update actual signals.
+       */
+      if (acknowledgement.status !== "ACK") {
+        const failedState = this.enterFailSafe(
+          desiredState,
+          acknowledgement.status,
+        );
+
+        if (this.persistence) {
+          await this.persistence.recordFailure(
+            command,
+            acknowledgement.status,
+            acknowledgement.message,
+            failedState,
+            acknowledgement.acknowledgedAt,
+          );
+        }
+
+        return {
+          success: false,
+          state: failedState,
+          command,
+          acknowledgement,
+          error: acknowledgement.message,
+        };
+      }
+
+      /*
+       * STEP 4:
+       * Update actual state only after a successful ACK.
+       */
+      const actualState = applyActualSignalStage(
+        desiredState,
+        stage,
+      );
+
+      const onlineState = setControllerStatus(
+        actualState,
+        ControllerStatus.ONLINE,
+      );
+
+      /*
+       * STEP 5:
+       * Persist acknowledged command and actual states.
+       */
+      if (this.persistence) {
+        await this.persistence.recordAcknowledgement(
+          command,
+          acknowledgement,
+          onlineState,
+        );
+      }
+
+      return {
+        success: true,
+        state: onlineState,
+        command,
+        acknowledgement,
+      };
     });
   }
 
@@ -164,3 +231,14 @@ export class ControllerService {
     );
   }
 }
+
+/*
+ * Production service:
+ * Uses the simulated controller adapter and Prisma persistence.
+ */
+export const persistentControllerService = new ControllerService(
+  simulatedController,
+  3000,
+  junctionActor,
+  controllerPersistence,
+);

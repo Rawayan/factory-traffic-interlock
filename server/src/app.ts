@@ -3,6 +3,7 @@ import cors from "cors";
 
 import telemetryRouter from "./telemetry/telemetry.routes.js";
 import junctionRouter from "./junctions/junction.routes.js";
+import controllerRouter from "./controllers/controller.routes.js";
 
 const app = express();
 
@@ -15,7 +16,6 @@ app.use(
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Health check.
 app.get("/health", (_req, res) => {
   res.status(200).json({
     success: true,
@@ -24,13 +24,10 @@ app.get("/health", (_req, res) => {
   });
 });
 
-// Junction management APIs.
 app.use("/api/junctions", junctionRouter);
-
-// Telemetry ingestion API.
 app.use("/api/telemetry", telemetryRouter);
+app.use("/api/controller", controllerRouter);
 
-// Global fallback for unknown routes.
 app.use((_req, res) => {
   res.status(404).json({
     success: false,
