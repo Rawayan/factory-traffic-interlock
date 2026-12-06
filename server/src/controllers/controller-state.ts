@@ -1,4 +1,3 @@
-
 import {
   Direction,
   JunctionState,
@@ -6,12 +5,25 @@ import {
   TransitionStage,
 } from "../domain/models.js";
 
-import { assertSafetyInvariants } from "../domain/safety-invariants.js";
+import {
+  assertSafetyInvariants,
+} from "../domain/safety-invariants.js";
 
+import {
+  assertStagePreconditions,
+} from "../domain/state-machine.js";
+
+/**
+ * Applies a physical signal stage only after the controller
+ * has acknowledged successful execution.
+ */
 export function applyActualSignalStage(
   state: JunctionState,
   stage: TransitionStage,
 ): JunctionState {
+  assertSafetyInvariants(state);
+  assertStagePreconditions(state, stage);
+
   const signals = {
     ...state.signals,
     [Direction.NORTH]: { ...state.signals[Direction.NORTH] },
@@ -25,21 +37,9 @@ export function applyActualSignalStage(
       signals[direction].actualState = SignalColor.RED;
     }
   } else if (stage.phase === "YELLOW") {
-    if (!stage.direction) {
-      throw new Error(
-        "YELLOW stage requires a direction.",
-      );
-    }
-
-    signals[stage.direction].actualState = SignalColor.YELLOW;
+    signals[stage.direction!].actualState = SignalColor.YELLOW;
   } else {
-    if (!stage.direction) {
-      throw new Error(
-        "GREEN stage requires a direction.",
-      );
-    }
-
-    signals[stage.direction].actualState = SignalColor.GREEN;
+    signals[stage.direction!].actualState = SignalColor.GREEN;
   }
 
   const nextState: JunctionState = {
