@@ -25,7 +25,7 @@ model Junction {
   signals             SignalState[]
   queues              VehicleQueue[]
   telemetryEvents     TelemetryEvent[]
-  auditLogs           AuditLog[]
+  auditLogs            AuditLog[]
   controllerCommands  ControllerCommand[]
   transitions         Transition[]
 
@@ -91,6 +91,12 @@ model TelemetryEvent {
   @@index([junctionId, receivedAt])
   @@index([vehicleId, sequenceNo])
   @@index([eventType])
+}
+
+model VehicleSequenceCursor {
+  vehicleId       String   @id
+  lastSequenceNo  Int      @default(0)
+  updatedAt       DateTime @updatedAt
 }
 
 model AuditLog {

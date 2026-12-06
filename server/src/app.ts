@@ -2,6 +2,8 @@
 import express from "express";
 import cors from "cors";
 
+import telemetryRouter from "./telemetry/telemetry.routes.js";
+
 const app = express();
 
 app.use(
@@ -14,8 +16,7 @@ app.use(express.json());
 
 app.use(express.urlencoded({ extended: true }));
 
-// Initial health-check endpoint.
-// Business APIs will be implemented in later steps.
+// Health check.
 app.get("/health", (_req, res) => {
   res.status(200).json({
     success: true,
@@ -23,6 +24,9 @@ app.get("/health", (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Telemetry ingestion API.
+app.use("/api/telemetry", telemetryRouter);
 
 // Global fallback for unknown routes.
 app.use((_req, res) => {
